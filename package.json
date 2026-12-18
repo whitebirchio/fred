@@ -5,26 +5,26 @@
   "scripts": {
     "dev": "next dev",
     "dev:local": "DATABASE_URL= next dev --port 3001",
-    "build": "next build",
+    "build": "next build && node scripts/package-lambda.mjs",
     "start": "next start",
     "lint": "eslint",
+    "typecheck": "tsc --noEmit",
+    "synth": "npm run build && npm run synth -w fred-infra",
+    "deploy": "npm run build && npm run deploy:production -w fred-infra",
     "db:push": "node --env-file-if-exists=.env node_modules/.bin/drizzle-kit push",
     "db:seed": "node --env-file-if-exists=.env node_modules/.bin/tsx src/db/seed.ts",
     "icons": "node scripts/make-icons.mjs",
-    "preview": "opennextjs-cloudflare build && opennextjs-cloudflare preview",
-    "deploy": "opennextjs-cloudflare build && opennextjs-cloudflare deploy",
-    "upload": "opennextjs-cloudflare build && opennextjs-cloudflare upload",
-    "cf-typegen": "wrangler types --env-interface CloudflareEnv cloudflare-env.d.ts",
     "monarch:probe": "node --env-file=.env node_modules/.bin/tsx scripts/monarch_probe.ts",
     "sync:state": "node --env-file=.env node_modules/.bin/tsx scripts/db_state.ts",
     "sync:now": "node --env-file=.env node_modules/.bin/tsx scripts/sync_now.ts",
     "household:backfill": "node --env-file=.env node_modules/.bin/tsx scripts/backfill_household.ts",
     "verify:consistency": "node --env-file-if-exists=.env node_modules/.bin/tsx scripts/verify_consistency.ts",
-    "verify:access": "node node_modules/.bin/tsx scripts/verify_access.ts",
     "verify:dbrole": "node node_modules/.bin/tsx scripts/verify_db_role.ts",
-    "monarch:refresh": "node --env-file-if-exists=.env scripts/monarch-refresh.mjs"
+    "monarch:refresh": "node --env-file-if-exists=.env scripts/monarch-refresh.mjs",
+    "verify:auth": "node node_modules/.bin/tsx scripts/verify_auth.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-ssm": "^3.1161.0",
     "@electric-sql/pglite": "^0.5.4",
     "@neondatabase/serverless": "^1.1.0",
     "date-fns": "^4.4.0",
@@ -35,7 +35,6 @@
     "recharts": "^3.9.2"
   },
   "devDependencies": {
-    "@opennextjs/cloudflare": "^1.20.1",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
     "@types/react": "^19",
@@ -46,7 +45,12 @@
     "pg": "^8.22.0",
     "tailwindcss": "^4",
     "tsx": "^4.23.1",
-    "typescript": "^5",
-    "wrangler": "^4.112.0"
+    "typescript": "^5"
+  },
+  "workspaces": [
+    "infra"
+  ],
+  "engines": {
+    "node": ">=22"
   }
 }

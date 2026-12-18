@@ -1,145 +1,162 @@
-# Authentication: Cloudflare Access
+# Authentication: Google sign-in, in the app
 
-Fred holds a complete financial history and is served on the public internet.
-It has **no login of its own** — authentication is Cloudflare Access, enforced
-at the edge, with an independent token check inside the Worker as a second
-layer.
+Fred holds a complete financial history and is served on the public internet
+at **https://fred.whitebirch.io**. Sign-in is Google OpenID Connect inside the
+app, the same design as Trader's dashboard (whitebirchio/trader,
+`SPEC-dashboard.md`): only Google accounts listed in `ALLOWED_EMAILS` (Scott
+and Kate) get in.
 
-## Why Access rather than Google OAuth in the app
+Until December 2026 this was Cloudflare Access at the edge plus a JWT check in
+the Worker. That went with the move off Cloudflare ([DEPLOY.md](DEPLOY.md)).
 
-Both end up asking "is this Scott or Kate?", but they differ in where the
-question gets asked.
+## The layers
 
-|  | Cloudflare Access | OAuth in the app (Auth.js etc.) |
-|---|---|---|
-| Where it runs | Cloudflare's edge, in front of the Worker | Inside the Worker, on every request |
-| Unauthenticated traffic | never reaches Fred | reaches Fred; the login route is the attack surface |
-| Code to maintain | none | sessions, callbacks, CSRF, token refresh |
-| Worker bundle | +0 | +100s of KB against a 3 MB free-plan cap |
-| Cost | free to 50 users | free |
-| Stays logged in | session up to 1 month | whatever you build |
+**1. The raw endpoint is closed.** The app runs on a Lambda Web Function whose
+endpoint uses `AuthType: IamAuth`. Only Fred's CloudFront distribution can call
+it: CloudFront signs every origin request (origin access control) and a
+resource policy allows `lambda:InvokeWebFunctionEndpoint` from that
+distribution alone. The generated `*.on.aws` URL refuses everyone else with a
+403 before any Fred code runs. (`infra/lib/web.ts`; asserted in
+`infra/test/stacks.test.ts`.)
 
-Access can *use* Google as its identity provider, so "sign in with Google" is
-still available without hand-rolling OAuth. Fred is currently set up for
-**one-time PIN**: a code emailed to an allowlisted address, no IdP setup at
-all. Switching to Google later is a dropdown in the Zero Trust dashboard and
-needs no code change.
+**2. The session check (`src/proxy.ts`).** Every request except hashed build
+assets and the PWA's icons passes through Next's Proxy: page renders, server
+actions (a POST to the page's own path) and route handlers alike. Without a
+valid session cookie, a page navigation is redirected to `/login` and anything
+else gets a `401`. The cookie's email is checked against the *current*
+allowlist on every request, so removing an address locks it out on the next
+fresh environment, without waiting for its cookie to expire.
 
-## The two layers
+On Cloudflare the check lived in `worker.ts`, because OpenNext could not bundle
+Node-runtime Proxy for Workers. On AWS the app is Next's own standalone server,
+so it's an ordinary `proxy.ts`.
 
-**1. Access, at the edge (the real gate).** Enabled from the Worker's
-*Settings → Domains & Routes → Enable Cloudflare Access*. It works on the
-`workers.dev` hostname — no custom domain required. Requests without a valid
-session are stopped by Cloudflare and never reach the Worker.
+**3. Server-action origin check.** CloudFront has to send the Web Function's
+own hostname as `Host` (the origin request is SigV4-signed). Next's CSRF
+protection compares a server action's `Origin` with that host and would refuse
+every form, so `next.config.ts` names `fred.whitebirch.io` in
+`experimental.serverActions.allowedOrigins`. Any other origin is still refused.
+Together with `SameSite=Lax` session cookies, that is Fred's CSRF protection.
 
-**2. Token verification, in the Worker (defence in depth).** `worker.ts` wraps
-the OpenNext handler and verifies the Access JWT on every request before
-Next.js sees it. This exists because layer 1 is a dashboard toggle: if Access
-is ever switched off, or a custom domain or route is added later without a
-policy attached, layer 2 keeps the app closed instead of silently serving
-everything.
+## The sign-in flow
 
-`src/lib/access.ts` verifies the RS256 signature against the team's published
-keys (`https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`), then checks
-issuer, audience and expiry. It is dependency-free Web Crypto — the Worker
-bundle is at ~1.6 MB of a 3 MB cap, so pulling in a JWT library was not worth
-it.
+1. `/login` → **Sign in with Google** → `/auth/start`.
+2. `/auth/start` sends the browser to Google with `state`, `nonce` and a PKCE
+   `S256` challenge. Those three are remembered in a signed, 10-minute
+   `__Host-fred_oauth` cookie: no server-side state.
+3. Google redirects to `/auth/callback`. Fred checks the cookie and `state`,
+   then exchanges the code at Google's token endpoint with the PKCE verifier
+   and the client secret.
+4. The ID token comes straight from Google over TLS, so its claims are trusted
+   (OIDC Core 3.1.3.7 step 6) and checked: issuer, audience (our client id),
+   expiry, `nonce`, `email_verified`, and the email against `ALLOWED_EMAILS`.
+5. On success, Fred sets `__Host-fred_session`: an HMAC-signed
+   `{email, exp}` that lasts **30 days**, the same as the Access session it
+   replaces. It's `HttpOnly`, `Secure` and `SameSite=Lax`.
 
-**Why the Worker entrypoint and not `proxy.ts`:** Next 16 renamed Middleware to
-Proxy and runs it on the Node runtime only — the `runtime` config option throws
-if you try to set it — and OpenNext cannot bundle Node middleware for Workers.
-Wrapping the entrypoint is also broader: it covers server actions, route
-handlers and assets, not just rendered routes.
+Refusals render a short page with the reason and log
+`{"message":"sign-in refused","reason":…}`. The attempted address is not
+logged.
 
 ## Failure modes, by design
 
 | Situation | Response |
 |---|---|
-| No token (stranger with the URL) | `401 Not authorised: no Access token on the request.` |
-| Forged or tampered token | `401` with the specific reason |
-| Expired session | `401 Not authorised: session expired.` |
-| Token for a different Access app or team | `401` |
-| Client sends its own `x-fred-user` header | stripped before Next.js sees it; still `401` |
-| **Deployed without the `CF_ACCESS_*` secrets** | `500` with setup instructions — it does not fall open |
-
-That last row is the important one: a deployed Worker missing its Access
-config refuses to serve anything, on the same principle as the `DATABASE_URL`
-check in `src/db/index.ts`.
+| Stranger calls the raw Web Function URL | `403` from Lambda (no OAC signature) |
+| No or invalid session, page navigation | `302` → `/login` |
+| No or invalid session, server action or other request | `401 Not signed in.` |
+| Forged, tampered or expired cookie | treated as no session |
+| Valid cookie for an address since removed from `ALLOWED_EMAILS` | treated as no session |
+| Google account not in `ALLOWED_EMAILS`, or email unverified | `403` "Fred is private to its household." |
+| Server action from another origin | refused by Next |
+| **Deployed with any setting missing or invalid** | `503` naming the missing settings (never their values). It does not fall open. |
+| SSM unreachable at start | same `503`; the error is logged by name only |
 
 ## Where enforcement applies
 
-`authMode()` decides:
+`authMode()` in `src/lib/auth/config.ts` decides:
 
-- `npm run dev` — **skipped**. No edge in front; there is nothing to verify.
-- `npm run preview` — **skipped** when `.dev.vars` sets `NEXTJS_ENV=development`
-  (the sample file does). Remove that line to exercise the enforce path
-  locally.
-- Deployed Worker — **enforced**, or fails closed if unconfigured.
+- `npm run dev` with none of the sign-in settings → **skipped**. This is the
+  zero-setup PGlite workflow, as before.
+- `npm run dev` with all of them set (`APP_URL=http://localhost:3000`) →
+  **enforced**, for exercising the real Google flow. Half-set → `503`, so a
+  typo never silently turns auth off.
+- Any production build (`next start`, the Web Function) → **enforced**, or
+  `503` if anything is missing.
 
 ## Configuration
 
-Two secrets, both required in production:
+All production values live in SSM under `/fred/production/`. They're written
+by `scripts/set-secrets.sh` from `.env`, and the Web Function's role can read
+exactly these names and nothing else in the account:
 
-| Secret | Value | Where to find it |
-|---|---|---|
-| `CF_ACCESS_TEAM_DOMAIN` | `whitebirchsoftware` (or the full `yourteam.cloudflareaccess.com`) | Zero Trust → Settings → Custom Pages, or the URL you log in at |
-| `CF_ACCESS_AUD` | the application's **Audience (AUD) tag** | Zero Trust → Access → Applications → *your app* → Overview |
+| Parameter | Value |
+|---|---|
+| `GOOGLE_CLIENT_ID` | the "Fred" OAuth client's id (not secret; lives here so a new client needs no code change) |
+| `GOOGLE_CLIENT_SECRET` | that client's secret |
+| `SESSION_KEY` | 48 random characters, generated by the script. **Rotating it signs everyone out.** |
+| `ALLOWED_EMAILS` | `scott@…,kate@…` (kept out of this public repo) |
+| `DATABASE_URL` | the `fred_app` role's URL ([DEPLOY.md](DEPLOY.md) step 1b) |
+
+`src/instrumentation.ts` loads them into `process.env` once per execution
+environment, before the server takes a request. A running environment keeps
+what it loaded. Environments are replaced within minutes of going idle, and
+every deploy starts fresh ones, so a change applies at the latest on the next
+deploy.
+
+## Signing out
+
+**Sign out** in the header is a `POST /auth/logout` (a link or image elsewhere
+can't sign anyone out). It clears the cookie on that device. Sessions are
+stateless, so a cookie copied off a device stays valid until it expires. To end
+**every** session at once, rotate `SESSION_KEY` (`scripts/set-secrets.sh` after
+deleting it from `.env`) and deploy.
+
+A `__Host-` cookie can only be cleared by a `Set-Cookie` that repeats `Secure`
+and `Path=/`. NextResponse's `cookies.delete()` omits `Secure`, so browsers
+ignore it and the session survives. Fred clears cookies with
+`clearedCookie()` instead. (Trader's dashboard calls `cookies.delete()`, and
+its sign-out very likely has this bug.)
+
+## Verifying
 
 ```bash
-npx wrangler secret put CF_ACCESS_TEAM_DOMAIN
-npx wrangler secret put CF_ACCESS_AUD
+npm run verify:auth
 ```
 
-## Session length
+Drives every refusal path in `src/lib/auth/` against a faked Google token
+endpoint: forged, tampered, truncated and expired cookies; an OAuth cookie
+replayed as a session; a callback from another browser; a state or nonce
+mismatch; an ID token for another app, from another issuer or expired; an
+unverified or unlisted email; and the fail-closed configuration rules. Google
+can't be stood up in a test, and auth code that has never rejected a bad
+token is untested code.
 
-Zero Trust → Access → Applications → *your app* → **Session Duration**.
-Default is 24 hours; the maximum is **1 month**, which is what you want for an
-installed PWA — it means roughly a dozen sign-ins a year rather than one a day.
+Before merging, these were also checked against the packaged Lambda build with
+a fake SSM endpoint: secrets loaded before the first request; `503` naming the
+gaps when parameters were missing or SSM was unreachable; `/` → `/login`;
+`POST /` → `401`; `/auth/start` → Google with PKCE. And under `next dev` with
+sign-in on, in Chromium: every page rendering under the CSP with no console
+errors, a server action replayed with CloudFront's `Host` accepted from
+`https://fred.whitebirch.io` and refused from another origin, and sign-out
+actually ending the session.
 
-The session is a cookie, so it survives closing the app and restarting the
-phone. Signing out is deliberate: the "Sign out" link in Fred's header goes to
-`https://<team>.cloudflareaccess.com/cdn-cgi/access/logout`, which ends the
-Access session rather than just Fred's view of it.
+## Notes
 
-## Verifying the token check
-
-```bash
-npm run verify:access
-```
-
-Mints an RSA keypair, signs tokens with it, and asserts each way verification
-must fail — forged signature, tampered payload, `alg: "none"`, HS256 algorithm
-confusion, expired, wrong audience, wrong team, unknown key id. Auth code that
-has never rejected a bad token is untested code, and a live Access tenant
-can't be stood up in a test.
-
-The enforce path itself was exercised against the real Workers runtime via
-`opennextjs-cloudflare preview` with the secrets set and `NEXTJS_ENV` removed:
-unauthenticated `GET` → 401, forged cookie → 401, forged `x-fred-user` header →
-401, `POST` to a server action → 401.
-
-## Notes and limits
-
-- **Identity.** The verified email is passed to the app as `x-fred-user` and
-  shown in the header. `currentSession()` in `src/lib/session.ts` reads it.
-  Fred does not yet use it for anything else — both members see the same
-  household view — but per-person lenses could key off it later.
-- **The service worker** never intercepts `/cdn-cgi/*` and never caches
-  redirects or non-`basic` responses, so an expired session cannot get baked
-  into the installed PWA's cache.
-- **Automated access.** Access blocks non-browser clients too — anything that
-  needs to reach Fred non-interactively needs an Access *service token*, not a
-  hole in the policy. In use since `scripts/monarch-refresh.mjs`, which pushes
-  a freshly-minted Monarch token to `POST /api/monarch-credentials` this way
-  (`CF-Access-Client-Id`/`CF-Access-Client-Secret` headers) rather than
-  requiring a human to click through the login page each time. Setup:
-  [SYNC.md § Keeping the token fresh](SYNC.md#keeping-the-token-fresh--npm-run-monarchrefresh).
-- **Kate's access** is just a second email in the Access policy. Zero Trust
-  free covers 50 users.
-- **The database credential is separately confined.** The Worker connects as
-  `fred_app`, which can only SELECT/INSERT/UPDATE/DELETE — it cannot DROP,
-  TRUNCATE, ALTER, create tables or create roles. The owning role never leaves
-  the laptop. So a leaked Worker secret is bad but not destructive, and cannot
-  be escalated into control of the Neon project. See
-  [`scripts/sql/app_role.sql`](../scripts/sql/app_role.sql), step 1b of
-  [DEPLOY.md](DEPLOY.md), and `npm run verify:dbrole`.
+- **Kate's access** is her address in `ALLOWED_EMAILS`. The Google OAuth
+  client stays in *Testing* mode (no Google review needed), which means both
+  accounts must also be listed as **test users** on its consent screen.
+- **The service worker** never intercepts `/login` or `/auth/*`, and never
+  caches redirects or non-`basic` responses, so an expired session can't get
+  baked into the installed PWA's cache.
+- **Headers.** Every response through the proxy gets a nonce-based CSP,
+  `frame-ancestors 'none'`, `no-store`, HSTS, `nosniff` and
+  `Referrer-Policy: same-origin`, as on Trader's dashboard.
+- **Automated access.** There is none. The Cloudflare build needed an Access
+  service token for `monarch:refresh` to push the Monarch token over HTTPS.
+  That script now writes to the database directly from the laptop
+  ([SYNC.md](SYNC.md)), so the app has no endpoint that accepts credentials.
+- **The database credential is separately confined.** The app connects as
+  `fred_app` (DML only: no DROP, TRUNCATE, ALTER, CREATE TABLE or roles). The
+  owning role never leaves the laptop. See `scripts/sql/app_role.sql` and
+  `npm run verify:dbrole`.

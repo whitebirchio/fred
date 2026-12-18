@@ -1,30 +1,29 @@
 // Server-only: importing `next/headers` already fails in a client component,
 // so no extra guard dependency is needed.
-import { headers } from "next/headers";
-import { IDENTITY_HEADER, accessConfig, authMode, logoutUrlFor } from "./access";
+import { cookies } from "next/headers";
+import { authMode } from "./auth/config";
+import { sessionEmail } from "./auth/oidc";
+import { SESSION_COOKIE } from "./auth/tokens";
 
 export type Session = {
-  /** Verified email from the Access token; null when auth is not enforced. */
+  /** Verified Google email; null when signed out or when auth is skipped. */
   email: string | null;
-  /** Where to send the user to actually end the session (Access owns it). */
-  logoutUrl: string | null;
-  /** False in local dev, where there is no edge in front to authenticate. */
+  /** False in zero-setup local dev, where there is no sign-in at all. */
   enforced: boolean;
 };
 
 /**
- * Who is signed in, according to the Access token the proxy already verified.
- *
- * The proxy sets `IDENTITY_HEADER` from the token's claims and strips any
- * inbound copy, so this value cannot be forged by a client sending the header.
+ * Who is signed in. The proxy has already refused any request without a valid
+ * session (src/proxy.ts); this re-reads the same signed cookie so pages can
+ * show who it is. `email` is null only on the public sign-in pages.
  */
 export async function currentSession(): Promise<Session> {
-  const enforced = authMode() === "enforce";
-  if (!enforced) return { email: null, logoutUrl: null, enforced: false };
-  const cfg = accessConfig();
-  return {
-    email: (await headers()).get(IDENTITY_HEADER),
-    logoutUrl: cfg ? logoutUrlFor(cfg) : null,
-    enforced: true,
-  };
+  const auth = authMode();
+  if (auth.mode !== "enforce") return { email: null, enforced: false };
+  const email = await sessionEmail(
+    auth.config,
+    (await cookies()).get(SESSION_COOKIE)?.value,
+    Math.floor(Date.now() / 1000),
+  );
+  return { email, enforced: true };
 }

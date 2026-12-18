@@ -442,8 +442,9 @@ balances — verified against the live API: 578 points with no gaps, back to
 first connected (33 of 36 have `createdAt` in Jan 2025), not a retention
 window, so the history is stable rather than rolling.
 
-It costs one request per account, which is far more subrequests than a Workers
-invocation may make, so it is a **CLI backfill**
+It costs one request per account -- far more subrequests than a Workers
+invocation could make when Fred ran there, and still slow for a request -- so
+it is a **CLI backfill**
 (`scripts/backfill_history.ts`) rather than part of a sync. Routine syncs keep
 the recent end current from the short trailing window already in
 `fetchAccounts`. Once backfilled the points are Fred's, regardless of what the

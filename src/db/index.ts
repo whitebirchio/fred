@@ -7,21 +7,22 @@ import path from "node:path";
 import * as schema from "./schema";
 
 // Driver selection:
-//   DATABASE_URL set (Workers or Node) -> Neon serverless driver (SQL over
-//     HTTP; works in both runtimes, so the app never needs node-postgres)
-//   Node without DATABASE_URL          -> embedded PGlite in .data/pglite
+//   DATABASE_URL set          -> Neon serverless driver (SQL over HTTP: no
+//     connection to hold open across Lambda freezes, no pool to size)
+//   unset, production build   -> refuse (the Web Function loads it from SSM,
+//     src/instrumentation.ts; missing means misconfigured, not "use PGlite")
+//   unset, `next dev`/scripts -> embedded PGlite in .data/pglite
 //     (zero-setup local dev)
 
 export type Db = NeonHttpDatabase<typeof schema>;
 
-const isWorkers =
-  typeof navigator !== "undefined" &&
-  navigator.userAgent === "Cloudflare-Workers";
+// On AWS, SECRETS_PATH marks the deployed server (infra/lib/web.ts).
+const isDeployed = () => Boolean(process.env.SECRETS_PATH);
 
-// PGlite must never reach the Workers bundle (its WASM alone exceeds the free
-// plan's 3 MB cap). Bundler tracers constant-fold plain string concatenation,
-// so the specifier is built from an env read, which cannot be folded at
-// build time.
+// PGlite is kept out of the deployed bundle: Next's file tracer would
+// otherwise copy its WASM into the standalone output. Tracers constant-fold
+// plain string concatenation, so the specifier is built from an env read,
+// which cannot be folded at build time.
 const untraceable = (name: string) => name + (process.env.__FRED_NOOP__ ?? "");
 
 function buildDb(): Db {
@@ -29,9 +30,9 @@ function buildDb(): Db {
   if (url) {
     return drizzleNeonHttp(neon(url), { schema });
   }
-  if (isWorkers) {
+  if (isDeployed()) {
     throw new Error(
-      "DATABASE_URL is not set. Add the Neon connection string with: npx wrangler secret put DATABASE_URL",
+      "DATABASE_URL is not set. Store the fred_app connection string in SSM: scripts/set-secrets.sh (docs/DEPLOY.md)",
     );
   }
 

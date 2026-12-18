@@ -112,7 +112,7 @@ Monthly close diffs already surface everything needed: growth outliers vs
 benchmark, missed expected contributions, salary/bonus changes detected in
 paychecks, stale accounts (BECU, BTC), valuation staleness, savings-rate
 regression. A small rules engine + a notifications panel (and later, email
-via a Workers cron) covers it.
+via SES from a scheduled Lambda, as Trader sends its) covers it.
 
 ### 1.9 Scenario sandbox
 Four job changes, two sabbaticals — life events are the norm in this data.
@@ -180,7 +180,8 @@ recurring-obligation calendar against paycheck dates, and the full P&L
 waterfall in 1.3.
 
 ### Mechanics
-`MONARCH_TOKEN` as a Worker secret; a Cloudflare Cron Trigger (free) runs a
+The Monarch token in the database (`npm run monarch:refresh`); an
+EventBridge Scheduler → Lambda job (free tier, as Trader's engine) could run a
 nightly sync; a "Sync now" button for on-demand. The Claude-side Monarch MCP
 server is useful for exploration, but the app syncs directly against
 Monarch's API so it works without Claude in the loop.

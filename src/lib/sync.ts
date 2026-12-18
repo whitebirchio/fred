@@ -71,7 +71,9 @@ function dedupeBy<T>(rows: T[], keyFn: (r: T) => string): T[] {
 // parameter count well under Postgres's limit and, more importantly, keeps
 // the number of subrequests a sync issues small and bounded rather than
 // scaling 1:1 with row count -- see runSync's comment below for why that
-// matters on a free-plan Worker.
+// mattered on a free-plan Worker. On AWS there is no subrequest cap, but each
+// Neon query is still one HTTP round trip and "Sync now" must finish inside
+// the 60 s request limit (infra/lib/web.ts), so the batching stays.
 const CHUNK = 500;
 
 export type SyncStats = {

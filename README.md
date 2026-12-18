@@ -33,6 +33,7 @@ that already has data — see [docs/SEED.md](docs/SEED.md).
 
 > `data/seed/` contains real financial data. The repo is expected to stay
 > private; add it to `.gitignore` if that ever changes.
+> **As of 2026-12-18, GitHub reports this repository as public.**
 
 ## Pages
 
@@ -48,25 +49,25 @@ that already has data — see [docs/SEED.md](docs/SEED.md).
 | `/monthly` | Monthly close checklist — enter statement balances, growth is derived |
 | `/sync` | Provider connection status, sync-now, run history |
 
-Authentication (Cloudflare Access, enforced at the edge with an independent
-token check in the Worker) is in [docs/AUTH.md](docs/AUTH.md). The one-time
+Authentication (Google sign-in in the app, limited to an allowlist of
+household accounts) is in [docs/AUTH.md](docs/AUTH.md). The one-time
 bootstrap and how to seed a real database live in
 [docs/SEED.md](docs/SEED.md); metric definitions and where each number
 originally came from in [docs/ANALYSIS.md](docs/ANALYSIS.md); the external-sync
 architecture (provider abstraction, dedup rules, idempotency) in
 [docs/SYNC.md](docs/SYNC.md); the unified household account model design in
-[docs/HOUSEHOLD.md](docs/HOUSEHOLD.md). Deployment (Neon + Cloudflare Workers
-via OpenNext) is wired — manual account steps are in
-[docs/DEPLOY.md](docs/DEPLOY.md); future-feature thinking lives in
+[docs/HOUSEHOLD.md](docs/HOUSEHOLD.md). Deployment (Neon + AWS: a Lambda Web
+Function behind CloudFront, in CDK under `infra/`, deployed by CI from `main`
+as Trader is) is in [docs/DEPLOY.md](docs/DEPLOY.md); future-feature thinking lives in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Access
 
-Deployed, Fred sits behind Cloudflare Access: a one-time PIN emailed to two
-allowlisted addresses, sessions lasting a month, and no login code of its own.
-The Worker independently verifies the Access token on every request and
-refuses to serve anything if Access is unconfigured. `npm run verify:access`
-exercises the verifier against forged, expired and wrong-audience tokens.
+Deployed at https://fred.whitebirch.io, Fred asks for Google sign-in and
+admits only the accounts in `ALLOWED_EMAILS` (two). Sessions last a month. The
+Lambda endpoint behind CloudFront refuses direct calls, and a deployed build
+missing any sign-in setting refuses to serve anything. `npm run verify:auth`
+drives every refusal path.
 
 The deployed app connects to Postgres as a least-privilege role (`fred_app`:
 DML only, no DDL, no role creation); the owning role stays on the laptop for

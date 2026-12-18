@@ -1,0 +1,27 @@
+{
+  "name": "fred-infra",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fred infrastructure (AWS CDK v2): CI role, certificate and the production web stack. Mirrors whitebirchio/trader's infra/.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "cdk": "cdk",
+    "synth": "cdk synth --quiet",
+    "diff:production": "cdk diff FredProduction",
+    "deploy:ci": "cdk deploy FredCi",
+    "deploy:certs": "cdk deploy FredCerts --exclusively",
+    "deploy:production": "cdk deploy FredProduction --exclusively --require-approval never"
+  },
+  "devDependencies": {
+    "@types/node": "^20",
+    "aws-cdk": "^2.1147.0",
+    "tsx": "^4.23.1",
+    "typescript": "^5"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.275.0",
+    "constructs": "^10.8.1"
+  }
+}

@@ -1,24 +1,25 @@
-// Mint a Monarch Money API token by logging in programmatically, then push it
-// straight into the running app — no manual copy/paste, no wrangler secret
-// commands. Monarch's token lifetime is undocumented and unreliable (reports
-// range from months down to hours), so this is meant to be re-run often
-// enough that a refresh is a non-event.
+// Mint a Monarch Money API token by logging in programmatically, then write it
+// straight into Fred's database -- no manual copy/paste, no secret commands.
+// Monarch's token lifetime is undocumented and unreliable (reports range from
+// months down to hours), so this is meant to be re-run often enough that a
+// refresh is a non-event.
 //
 // WHY LOGGING IN LOCALLY STILL EXISTS: Monarch's web app authenticates with an
 // httpOnly session cookie + CSRF token, so there is no bearer token to copy
 // from the browser's Network tab. API clients instead POST credentials to
 // /auth/login/ and get back a token usable as `Authorization: Token <token>`.
-// This script does exactly that, prompting for your credentials locally —
+// This script does exactly that, prompting for your credentials locally --
 // they are sent only to Monarch, never stored, printed, logged, or sent
-// anywhere else. Only the resulting TOKEN (not your password) is pushed to
-// the deployed app.
+// anywhere else. Only the resulting TOKEN (not your password) is stored.
 //
 // Usage: npm run monarch:refresh
-// Pushes { token, deviceUuid } to FRED_APP_URL (default the production
-// workers.dev URL) via POST /api/monarch-credentials, authenticated with a
-// Cloudflare Access service token — see docs/SYNC.md for the one-time setup.
-// If the push fails for any reason, falls back to printing the raw values so
-// the old manual .env / wrangler secret path still works.
+// Writes { token, deviceUuid } to the app_config row the deployed app reads
+// (src/lib/monarch-credentials.ts), using DATABASE_URL from .env -- the Neon
+// owner connection your laptop already holds for db:push. Until the move to
+// AWS this was an HTTP push through a Cloudflare Access service token; writing
+// to the database directly needs no service credential and leaves the
+// internet-facing app with no endpoint that accepts credentials at all
+// (docs/SYNC.md). If the write fails, it falls back to printing the values.
 //
 // Monarch has no official API; if the login shape has drifted, this prints the
 // raw server response so the payload below can be adjusted (see docs/SYNC.md).
@@ -111,104 +112,52 @@ function looksLikeMfa(status, json) {
   );
 }
 
-const DEFAULT_APP_URL = 'https://fred.whitebirch.workers.dev';
+// Must match src/lib/monarch-credentials.ts.
+const CREDENTIALS_KEY = 'monarch_credentials';
 
 function printManualFallback(token, deviceUuid) {
-  stdout.write('\nFalling back to the manual path — add these yourself:\n\n');
+  stdout.write('\nFalling back to the manual path -- add these yourself:\n\n');
   stdout.write(`MONARCH_TOKEN=${token}\n`);
   stdout.write(`MONARCH_DEVICE_UUID=${deviceUuid}\n\n`);
   stdout.write(
-    'Locally: put them in .env. Deployed: `npx wrangler secret put MONARCH_TOKEN`\n' +
-      'and `npx wrangler secret put MONARCH_DEVICE_UUID` (these only work as a\n' +
-      'fallback the app checks if it has no database-stored token — see docs/SYNC.md).\n',
+    'Locally: put them in .env (the app falls back to them when the database\n' +
+      'holds no token -- see docs/SYNC.md). The deployed app reads only the\n' +
+      'database: fix DATABASE_URL in .env and re-run.\n',
   );
 }
 
-// Pushes the token to the running app instead of making you copy/paste it.
-// Never throws — any failure degrades to printing the raw values, the same
-// manual path this replaces, so a broken push never strands you.
-async function pushOrFallBack(token, deviceUuid) {
-  const appUrl = (process.env.FRED_APP_URL ?? DEFAULT_APP_URL).replace(
-    /\/$/,
-    '',
-  );
-  const headers = { 'Content-Type': 'application/json' };
-  if (
-    process.env.CF_ACCESS_SERVICE_CLIENT_ID &&
-    process.env.CF_ACCESS_SERVICE_CLIENT_SECRET
-  ) {
-    headers['CF-Access-Client-Id'] = process.env.CF_ACCESS_SERVICE_CLIENT_ID;
-    headers['CF-Access-Client-Secret'] =
-      process.env.CF_ACCESS_SERVICE_CLIENT_SECRET;
-  } else if (!appUrl.includes('localhost')) {
+// Writes the token where the app reads it. Never throws -- any failure
+// degrades to printing the raw values, so a broken write never strands you.
+async function storeOrFallBack(token, deviceUuid) {
+  const url = process.env.DATABASE_URL;
+  if (!url) {
     stdout.write(
-      '\n⚠ CF_ACCESS_SERVICE_CLIENT_ID/SECRET not set — the deployed app is behind\n' +
-        'Cloudflare Access, so this push will almost certainly be rejected.\n' +
-        'One-time setup: docs/SYNC.md § Keeping the token fresh.\n',
+      '\n✗ DATABASE_URL is not set in .env, so there is no database to write to.\n' +
+        '  Set it to the Neon connection string (docs/DEPLOY.md step 1).\n',
     );
+    printManualFallback(token, deviceUuid);
+    return;
   }
-
-  console.info('HEADERS', headers);
+  let host = '(unparseable URL)';
+  try {
+    host = new URL(url).host;
+  } catch {}
 
   try {
-    // redirect: "manual" is load-bearing. Cloudflare Access rejects an
-    // unauthenticated request with a 302 to its own login page — and that
-    // login page itself returns a normal HTTP 200 HTML document. Node's
-    // fetch() follows redirects by default and reports `ok` on the *final*
-    // response, so a plain `res.ok` check cannot tell "reached the API and
-    // succeeded" apart from "got bounced to Access's sign-in page" — both
-    // look like a 200. Manual mode surfaces the redirect instead of quietly
-    // wandering off to it.
-    const res = await fetch(`${appUrl}/api/monarch-credentials`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ token, deviceUuid }),
-      redirect: 'manual',
-    });
-
-    if (res.status === 0 || (res.status >= 300 && res.status < 400)) {
-      stdout.write(
-        `\n✗ Push to ${appUrl} was redirected (HTTP ${res.status || 'opaque'}) instead of reaching the app —\n` +
-          "Cloudflare Access didn't accept this request as authenticated.\n" +
-          'Check CF_ACCESS_SERVICE_CLIENT_ID/SECRET in .env and that the service\n' +
-          'token has an Allow policy on the Access application (docs/SYNC.md § Keeping\n' +
-          'the token fresh).\n',
-      );
-      printManualFallback(token, deviceUuid);
-      return;
+    const { neon } = await import('@neondatabase/serverless');
+    const sql = neon(url);
+    const value = { token, deviceUuid, refreshedAt: new Date().toISOString() };
+    const rows = await sql`
+      insert into app_config (key, value) values (${CREDENTIALS_KEY}, ${JSON.stringify(value)}::jsonb)
+      on conflict (key) do update set value = excluded.value
+      returning value->>'refreshedAt' as refreshed_at`;
+    if (rows[0]?.refreshed_at !== value.refreshedAt) {
+      throw new Error('the write did not read back');
     }
-
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      stdout.write(
-        `\n✗ Push to ${appUrl} failed: HTTP ${res.status} ${text}\n`,
-      );
-      printManualFallback(token, deviceUuid);
-      return;
-    }
-
-    // Belt and braces: a 2xx alone doesn't prove this is *my* route — verify
-    // the body actually looks like the response saveMonarchCredentials'
-    // caller returns, not just "some server said OK".
-    let body;
-    try {
-      body = await res.json();
-    } catch {
-      body = null;
-    }
-    if (!body?.ok) {
-      stdout.write(
-        `\n✗ Push to ${appUrl} returned HTTP ${res.status} but not the expected response —\n` +
-          `got: ${JSON.stringify(body).slice(0, 200)}\n`,
-      );
-      printManualFallback(token, deviceUuid);
-      return;
-    }
-
-    stdout.write(`\n✓ Token refreshed and pushed to ${appUrl}.\n`);
-    stdout.write('No further steps — the next sync will use it.\n');
+    stdout.write(`\n✓ Token refreshed and stored in ${host}.\n`);
+    stdout.write('No further steps -- the next sync will use it.\n');
   } catch (err) {
-    stdout.write(`\n✗ Could not reach ${appUrl}: ${err.message}\n`);
+    stdout.write(`\n✗ Could not store the token in ${host}: ${err.message}\n`);
     printManualFallback(token, deviceUuid);
   }
 }
@@ -243,7 +192,7 @@ async function main() {
   rl.close();
 
   if (json?.token) {
-    await pushOrFallBack(json.token, deviceUuid);
+    await storeOrFallBack(json.token, deviceUuid);
     process.exit(0);
   }
 

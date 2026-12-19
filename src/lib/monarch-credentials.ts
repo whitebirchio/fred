@@ -3,11 +3,11 @@ import { db, appConfig } from "@/db";
 
 // Where the Monarch API token lives once minted: a row in the existing
 // app_config table (see scripts/monarch-refresh.mjs for how it gets there).
-// Not a Cloudflare Worker secret — that would require `wrangler secret put`
-// (and effectively a redeploy-shaped step) every time Monarch's session
-// expires, which is undocumented and can be as short as hours. Storing it as
-// application data means refreshing it is a normal authenticated write, no
-// different from any other Fred mutation.
+// Not a deploy-time secret (an SSM parameter, formerly a Worker secret) —
+// that would need a secret write and a fresh server every time Monarch's
+// session expires, which is undocumented and can be as short as hours.
+// Storing it as application data means refreshing it is one database write
+// from the laptop (npm run monarch:refresh), with no endpoint in the app.
 
 const KEY = "monarch_credentials";
 

@@ -1,0 +1,72 @@
+# Build every push; deploy only main, as Trader does (whitebirchio/trader
+# .github/workflows/ci.yml). AWS deploys use GitHub OIDC (no stored keys): the
+# fred-github-deploy role trusts only main of this repo and can only assume
+# CDK's bootstrap roles (infra/lib/ci-stack.ts).
+#   - any branch → lint, typecheck, auth checks, build, infra tests, cdk synth
+#   - main       → the same, then deploy FredProduction
+#
+# Schema changes are NOT applied here: Fred has no migration files, and
+# `npm run db:push` stays a laptop step with the owner role (docs/DEPLOY.md).
+# Run it before merging a change that needs it.
+#
+# The repo is public, so its run logs are too: never echo a secret. CI holds
+# none — the app's secrets live in SSM and are read by the app at runtime.
+name: CI
+
+permissions:
+  contents: read
+  id-token: write # OIDC token for aws-actions/configure-aws-credentials
+
+on:
+  push:
+  workflow_dispatch:
+
+# One main pipeline at a time; a newer push displaces an older waiting run
+# (the lesson Trader recorded on 2026-11-13).
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && 'ci-main' || format('ci-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run verify:auth
+      - run: npm run verify:dbrole
+      # The packaged app (dist/app) is a CDK asset, so build before synth.
+      - run: npm run build
+      - run: npm run typecheck -w fred-infra
+      - run: npm test -w fred-infra
+      - run: npm run synth -w fred-infra
+
+  deploy-production:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - run: npm run build
+      - name: Deploy FredProduction (AWS)
+        run: npm run deploy:production -w fred-infra

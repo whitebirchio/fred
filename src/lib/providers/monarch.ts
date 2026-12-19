@@ -251,7 +251,8 @@ export class MonarchProvider implements SyncProvider {
     // transactions. At 100/page that's 40 subrequests just for pagination,
     // which alone leaves no room for the accounts/holdings fetches or the
     // sync's own database writes inside the free plan's 50-subrequest cap.
-    // 500/page brings the same pull to 8. Verified Monarch's API accepts it
+    // 500/page brings the same pull to 8 -- still worth it on AWS, where each
+    // page is time against the 60 s request limit. Verified Monarch's API accepts it
     // (tested 500 and 1000 directly; both returned the correct totalCount).
     const limit = 500;
     for (let offset = 0; offset < 5000; offset += limit) {

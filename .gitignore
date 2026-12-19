@@ -43,11 +43,9 @@ next-env.d.ts
 # local database (PGlite)
 /.data/
 
-# cloudflare / opennext
-/.open-next/
-/.wrangler/
-.dev.vars
-cloudflare-env.d.ts
+# packaged Lambda code (scripts/package-lambda.mjs) and CDK output
+/dist/
+/infra/cdk.out/
 !.env.example
 
 # stray Python clone if present locally (not part of the Fred app)

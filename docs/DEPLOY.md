@@ -1,189 +1,193 @@
-# Deploying Fred (Neon + Cloudflare Workers)
+# Deploying Fred (Neon + AWS)
 
-Everything code-side is wired: the OpenNext adapter builds the app for
-Workers ([wrangler.jsonc](../wrangler.jsonc), [open-next.config.ts](../open-next.config.ts)),
-and the database layer automatically uses the Neon serverless driver whenever
-`DATABASE_URL` is set (locally it falls back to embedded PGlite).
+Fred runs the way Trader's dashboard does (whitebirchio/trader, ADR-014 and
+`SPEC-dashboard.md`), in the same AWS account and region (`us-east-1`), with
+every resource in CDK under [`infra/`](../infra):
 
-Authentication is Cloudflare Access — see [AUTH.md](AUTH.md). Fred has no
-login of its own and **fails closed**: a deployed Worker without the Access
-secrets serves nothing but setup instructions, so there is no window where
-your finances sit unprotected on a public URL.
-
-Verified: `npx opennextjs-cloudflare build` succeeds; wrangler reports the
-bundle at 1.56 MB gzipped (free-plan cap is 3 MB); the Worker boots under
-`wrangler dev`, serves assets, enforces Access, and shows a clear error until
-the `DATABASE_URL` secret exists.
-
-## Manual steps (require your accounts)
-
-### 1. Neon — create and load the database (one-time)
-
-1. [console.neon.tech](https://console.neon.tech) → **New project** — name it
-   `fred`, pick the region closest to you, default Postgres version.
-2. On the project dashboard, **Connect** → copy the **pooled** connection
-   string (host contains `-pooler`).
-3. Locally: `cp .env.example .env` and paste it as `DATABASE_URL=...`.
-4. Load the schema and bootstrap your history into Neon:
-   ```bash
-   npm run db:push
-   npm run db:seed
-   ```
-   Both read `.env`, so they target Neon as soon as `DATABASE_URL` is set. The
-   seed prints where it is about to write — check that it says your Neon host
-   and not `embedded PGlite` before letting it run:
-   ```
-   Target: Postgres at ep-….neon.tech/fred (DATABASE_URL)
-   ```
-   This is a **one-time bootstrap** from the committed `data/seed/*.json`; the
-   `.xlsx` workbooks are not needed and are never read. Afterwards Fred owns
-   the data and the monthly close is what adds to it — running `db:seed`
-   against a populated database is refused. See [SEED.md](SEED.md).
-5. Sanity-check: `npm run dev` now runs against Neon (because `.env` sets
-   `DATABASE_URL`); the Overview should show **$2,403,754.02**, the same as
-   your local copy. Delete/rename `.env` any time you want dev to use the
-   local PGlite copy instead.
-
-### 1b. Create the app's own database role (one-time)
-
-The connection string from step 2 belongs to the project's **owner** role
-(`neondb_owner` — named after the database). It can drop tables, create roles
-and reach every database in the project. That is the right credential for
-migrations, and the wrong one to ship to an internet-facing Worker.
-
-So Fred uses two credentials:
-
-| Credential | Lives in | Can do |
+| Concern | Before (Cloudflare) | Now (AWS) |
 |---|---|---|
-| `neondb_owner` | `.env` on your laptop | everything — `db:push`, `db:seed` |
-| `fred_app` | Worker secret `DATABASE_URL` | SELECT/INSERT/UPDATE/DELETE, nothing else |
+| App server | Worker via OpenNext | Next.js **standalone** server on a **Lambda Web Function** (Node 24) |
+| Edge / TLS | workers.dev | **CloudFront** + a free **ACM** certificate for `fred.whitebirch.io` |
+| Raw origin | n/a | IamAuth endpoint, callable only by the distribution (OAC + resource policy) |
+| Sign-in | Cloudflare Access (one-time PIN) | **Google OIDC** in the app, `ALLOWED_EMAILS` allowlist ([AUTH.md](AUTH.md)) |
+| Secrets | `wrangler secret put` | **SSM Parameter Store** SecureStrings under `/fred/production/` |
+| Deploys | `npm run deploy` from the laptop | **GitHub Actions** on `main` through an OIDC role (no AWS keys in GitHub). `npm run deploy` stays as break-glass. |
+| Logs | Workers observability | **CloudWatch Logs**, 30-day retention |
+| Database | Neon | **unchanged** (Neon, same schema, same `fred_app` role) |
+| DNS | n/a (workers.dev) | **Cloudflare DNS**, DNS-only CNAMEs, the same as `trader.whitebirch.io` |
 
-The split is natural here because migrations already run from your laptop, not
-from the Worker: Fred does no DDL at runtime, so the deployed app never needs
-permission to change the schema.
+**What Cloudflare keeps:** DNS for whitebirch.io (and the inbound mail routing
+Trader relies on). Fred runs nothing there once the Worker is deleted (step 7).
 
-6. Generate a password — **alphanumeric only**:
-   ```bash
-   openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 32; echo
-   ```
-   This password is about to go inside a `postgresql://` URL, where
-   `@ # % : / ?` are structural characters, not just symbols. A generated
-   password containing one (a raw password-manager password often does) makes
-   the URL parser misread where the password ends and the host begins — the
-   connection string looks fine but fails to parse, and *every* request 500s
-   because every route touches the database. Alphanumeric sidesteps this
-   entirely; no escaping to get right.
+**Cost:** Web Functions bill per request, active CPU, and memory while an
+environment exists, including idle time until it scales to zero. Trader
+measured this at cents a month for one person. Fred's endpoint has the same
+bounds: at most 2 environments and 100 requests a second. CloudFront, ACM,
+SSM standard parameters and CloudWatch at this volume are within the free tier.
 
-7. Open the Neon **SQL Editor** (connected to the `fred` database as the
-   owner role) and run [`scripts/sql/app_role.sql`](../scripts/sql/app_role.sql),
-   replacing `CHANGE_ME` with the password from step 6.
+## How it fits together
 
-   > **Create this role with SQL, not from the Neon Console/CLI/API.** Roles
-   > created through those interfaces are automatically granted membership in
-   > `neon_superuser` — CREATEDB, CREATEROLE, BYPASSRLS, REPLICATION and
-   > read/write on every database. Clicking "Add role" in the dashboard would
-   > give you a second administrator, not a restricted app user. Roles created
-   > with SQL get only default public-schema privileges, which is the point.
+- `npm run build` → `next build` (standalone output) → `scripts/package-lambda.mjs`
+  writes `dist/app/` with an `index.js` that starts Next's server on the port
+  the Web Function runtime gives it.
+- `infra/lib/web.ts` uploads `dist/app` to a versioned S3 bucket, creates the
+  Web Function revision and endpoint, the CloudFront distribution, the OAC,
+  and a CloudFront Function that re-encodes `+` in query strings. Without that
+  function, OAC signatures fail on Google's callback (`scope=a+b`). Trader
+  found this; see its SPEC-dashboard D8.
+- At start, `src/instrumentation.ts` loads the five `/fred/production/`
+  parameters into `process.env`. The Web Function's role can read exactly
+  those names: not the path, and nothing of Trader's.
+- Requests may run **60 s** (Trader uses 30). "Sync now" runs the whole
+  Monarch sync inside one server action, and CloudFront's default origin
+  timeout ceiling is 60 s. If a cold, two-year sync ever runs past that,
+  CloudFront cuts the response. The `sync_runs` row then sits at "running",
+  as on a Worker crash. Raising it past 60 s needs a CloudFront quota
+  increase. Moving sync to a scheduled Lambda (as Trader's engine does) is
+  the real fix if it happens.
 
-   Save that password somewhere safe — Neon does not manage or display
-   passwords for SQL-created roles.
+## One-time setup
 
-   **Confirm the whole script actually ran** — SQL editors that stop at the
-   first error, or a partial paste, can silently leave you with the role but
-   none of its grants, which surfaces later as every page failing to load
-   rather than as an error here. Run this in the same editor and expect `64`:
-   ```sql
-   select count(*) from information_schema.role_table_grants where grantee = 'fred_app';
-   ```
-   `0` means the `GRANT`/`ALTER DEFAULT PRIVILEGES` statements never ran — go
-   back and run the rest of `app_role.sql` (the `CREATE ROLE` line will error
-   as a duplicate; skip it and run everything below it).
+You've already done Trader's AWS prerequisites in this account: the
+`whitebirch` SSO profile and `cdk bootstrap` of `us-east-1`. Fred reuses
+both, and reuses the GitHub OIDC provider that `TraderCi` created.
 
-8. Build the Worker's connection string by swapping the credentials in the
-   pooled URL from step 2:
-   ```
-   postgresql://fred_app:<password>@ep-….-pooler.<region>.aws.neon.tech/neondb?sslmode=require
-   ```
-   Keep this one for step 14. Leave `.env` pointing at the owner role.
+### 1. Neon: the database (already done)
 
-**If you later add a table**, `npm run db:push` runs as the owner and the new
-table is reachable by `fred_app` automatically — `app_role.sql` sets
-`ALTER DEFAULT PRIVILEGES` for exactly that reason. `npm run verify:dbrole`
-proves it, along with the rest of the boundary.
+Nothing changes. `.env` keeps the **owner** URL as `DATABASE_URL` (for
+`db:push`, `db:seed` and now `monarch:refresh`).
 
-### 2. Cloudflare — deploy the Worker (one-time)
+### 1b. The app's database role (already done)
 
-9. `npx wrangler login` — browser OAuth into the same Cloudflare account as
-   Corpus.
-10. `npm run deploy` — builds and publishes; prints your
-   `https://fred.<account>.workers.dev` URL.
+The deployed app connects as `fred_app` (DML only). If you no longer have its
+password, re-run [`scripts/sql/app_role.sql`](../scripts/sql/app_role.sql)'s
+`ALTER ROLE fred_app PASSWORD …` with a new **alphanumeric** password
+(`openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 32; echo`). Then put
+the pooled URL in `.env` as:
 
-   The URL will return **500 "Cloudflare Access is not configured"** until
-   step 14. That is deliberate — the Worker will not serve financial data it
-   cannot attribute to an authorised user, so the app is never briefly open
-   while you finish setup.
+```
+FRED_APP_DATABASE_URL=postgresql://fred_app:<password>@ep-…-pooler.<region>.aws.neon.tech/neondb?sslmode=require
+```
 
-### 3. Turn on Cloudflare Access (before the app can serve anything)
+`npm run verify:dbrole` proves the role's boundary on a throwaway database.
+Roles made in the Neon console get `neon_superuser`; make this one with SQL.
 
-11. Dashboard → **Workers & Pages** → **fred** → **Settings** →
-   **Domains & Routes** → on the `workers.dev` row, click
-   **Enable Cloudflare Access**. (This works on `workers.dev`; no custom
-   domain needed.)
-12. Click **Manage Cloudflare Access** to open the Zero Trust policy and add
-   the allowed emails — yours and Kate's. The default login method is a
-   one-time PIN emailed to those addresses: nothing to configure, no passwords
-   to manage. Zero Trust free covers up to 50 users.
-13. In Zero Trust → **Access** → **Applications** → the app that was just
-    created:
-    - set **Session Duration** to **1 month** (the maximum) so the installed
-      PWA rarely re-prompts;
-    - copy the **Audience (AUD) tag** from the Overview tab — you need it next.
+### 2. Google: the OAuth client
 
-### 4. Set the secrets and go live
+1. Google Cloud Console → **APIs & Services → OAuth consent screen**: an
+   *External* app named "Fred", left in **Testing**. Add both Google
+   accounts (yours and Kate's) as **test users**. Testing mode needs no
+   Google review, but only test users can sign in.
+2. **Credentials → Create credentials → OAuth client ID** → *Web
+   application*, named "Fred". Authorized redirect URIs:
+   - `https://fred.whitebirch.io/auth/callback`
+   - `http://localhost:3000/auth/callback` (optional, for local testing)
+3. Put the client id and secret in `.env` as `GOOGLE_CLIENT_ID` and
+   `GOOGLE_CLIENT_SECRET`. Add `ALLOWED_EMAILS=you@gmail.com,kate@gmail.com`.
 
-14. Set all three, then redeploy:
-    ```bash
-    npx wrangler secret put DATABASE_URL           # the fred_app string from step 8
-    npx wrangler secret put CF_ACCESS_TEAM_DOMAIN  # e.g. "yourteam"
-    npx wrangler secret put CF_ACCESS_AUD          # the AUD tag from step 13
-    npm run deploy
-    ```
-    Note `DATABASE_URL` here is the **`fred_app`** string, not the owner one in
-    your `.env`.
-15. Reload the URL — you should get the Access one-time-PIN prompt, then Fred
-    with your data, and your email in the top-right of the header.
+A separate client from Trader's keeps each consent screen's name right, and
+keeps either app's secret from opening the other.
 
-Afterwards, each redeploy is just `npm run deploy`.
+### 3. AWS: secrets, CI role and certificate
 
-### 5. Install the PWA
+```bash
+aws sso login --profile whitebirch
+scripts/set-secrets.sh          # .env → SSM /fred/production/*, prints names only
+```
 
-Open the workers.dev URL on your phone → Share → **Add to Home Screen**
-(iOS) or the install prompt (Android/desktop Chrome).
+Check that this repo's OIDC tokens use the immutable subject format (org and
+repo IDs) that `infra/lib/config.ts` expects. That's
+`repo:whitebirchio@104479267/fred@1309284757:…`, matching Trader's. Compare:
 
-### Later (when ready)
+```bash
+gh api repos/whitebirchio/fred/actions/oidc/customization/sub
+gh api repos/whitebirchio/trader/actions/oidc/customization/sub
+```
 
-- `npm run monarch:refresh` — logs into Monarch locally and pushes the token
-  straight to the deployed app; enables the sync on `/sync`. One-time setup
-  (a Cloudflare Access service token, so the push can authenticate) and how
-  it stays fresh going forward: [SYNC.md § Keeping the token fresh](SYNC.md#keeping-the-token-fresh--npm-run-monarchrefresh).
-- Custom domain: Worker → Settings → Domains & Routes → Add custom domain
-  (requires the domain's DNS on Cloudflare).
+If they differ, set Fred's the way Trader's is set. If they don't match, the
+deploy role can't be assumed: CI's deploy fails, safely.
+
+Then the two stacks CI never deploys:
+
+```bash
+cd infra
+npx cdk diff FredCi --profile whitebirch                       # review the IAM change
+npm run deploy:ci -- --profile whitebirch --require-approval never
+npm run deploy:certs -- --profile whitebirch
+```
+
+`FredCerts` waits on DNS validation. Get the record with
+`aws acm list-certificates --profile whitebirch` and then
+`aws acm describe-certificate --certificate-arn … --profile whitebirch`.
+Add it in **Cloudflare DNS** (`_….fred` CNAME → `….acm-validations.aws`,
+**DNS only**), and the deploy completes. Leave that record in place: ACM
+renews against it.
+
+### 4. GitHub: one variable
+
+Repo → Settings → Secrets and variables → Actions → **Variables**:
+
+| Name | Value |
+|---|---|
+| `AWS_DEPLOY_ROLE_ARN` | `arn:aws:iam::<account>:role/fred-github-deploy` |
+
+No secrets: CI never sees one. The app reads its own from SSM.
+
+### 5. First deploy
+
+Merge to `main` (or, from the laptop: `npm run deploy` with
+`AWS_PROFILE=whitebirch`). The stack prints two outputs:
+
+- `AppUrl`: `https://fred.whitebirch.io`
+- `AppCname`: add it in Cloudflare DNS as `fred` CNAME →
+  `d….cloudfront.net`, **DNS only** (proxied would put Cloudflare back in the
+  path and break the certificate).
+
+### 6. Check it
+
+- `https://fred.whitebirch.io` → `/login` → Google → the Overview with your
+  email in the header. Kate's account gets in; any other gets "Fred is
+  private to its household."
+- Submit something small (switch the scope bar), which exercises a server
+  action through CloudFront.
+- Run **Sync now** once and note how long it takes against the 60 s limit.
+- The raw endpoint refuses: the Web Function's URL (Lambda console →
+  `fred-web-production` → endpoint `main`) answers `403`.
+- **Sign out**, then reload: back at `/login`.
+- Logs: `/aws/lambda/web/fred-web-production` (and `.local`). Sign-ins log
+  `signed in` / `sign-in refused`.
+
+### 7. Retire Cloudflare
+
+Both deployments read and write the same Neon database, so they can run side
+by side for as long as you like. Once step 6 passes:
+
+1. Install the PWA again from `https://fred.whitebirch.io` (a new origin is a
+   new app) and remove the workers.dev one.
+2. Cloudflare dashboard → Workers & Pages → **fred** → Settings → **Delete**.
+3. Zero Trust → Access → Applications → delete Fred's application, and
+   Service Auth → delete the `fred-monarch-refresh` service token.
+4. Remove `CF_ACCESS_SERVICE_CLIENT_ID`/`SECRET` from `.env`.
+
+## Day to day
+
+- **Deploy:** merge to `main`. CI lints, typechecks, runs the auth and
+  database-role checks, builds, tests and synthesizes the infra, then
+  deploys. Other branches stop after the checks.
+- **Schema changes:** `npm run db:push` from the laptop with the owner URL,
+  **before** merging code that needs them. CI doesn't migrate: Fred has no
+  migration files, and the owner credential stays off GitHub.
+- **Rotate a secret:** edit `.env`, `scripts/set-secrets.sh`, then deploy (or
+  wait for idle environments to be replaced).
+- **Break-glass deploy:** `AWS_PROFILE=whitebirch npm run deploy`.
 
 ## Notes
 
-- **Free-tier fit**: Workers free = 100k requests/day + 10ms CPU/request —
-  orders of magnitude beyond personal use. Static assets are free and
-  unmetered. Neon free tier comfortably holds this dataset (a few MB).
-- `npm run preview` runs the production Worker build locally (reads
-  `.dev.vars` for `DATABASE_URL` if you want it to hit Neon). The sample
-  `.dev.vars` sets `NEXTJS_ENV=development`, which skips Access enforcement —
-  remove that line to exercise the real auth path locally.
-- **Auth checks**: `npm run verify:access` proves the token verifier rejects
-  forged, expired and wrong-audience tokens. See [AUTH.md](AUTH.md).
-- **Database role check**: `npm run verify:dbrole` builds Fred's schema in a
-  throwaway database, applies `app_role.sql`, and asserts the app role can
-  read and write but cannot DROP, TRUNCATE, ALTER, CREATE TABLE or CREATE
-  ROLE.
-- The monthly-close flow writes to whichever database the app is pointed at.
-  Once deployed, do your monthly close in the deployed app (Neon) — the local
-  PGlite copy is a dev sandbox, not a mirror.
+- **Local development is unchanged:** `npm run dev` uses PGlite with sign-in
+  skipped. `next start` and the packaged server are production builds and
+  require the sign-in settings, or answer `503`.
+- **Monthly close** writes to whichever database the app is pointed at. Do
+  it in the deployed app (Neon); the local PGlite copy is a sandbox.
+- **The Fred MCP connector.** Its server code isn't in this repository, so
+  this move doesn't touch it. If it's served from the Cloudflare Worker,
+  deleting the Worker (step 7) takes the connector down with it.

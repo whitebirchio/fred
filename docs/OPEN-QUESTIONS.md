@@ -27,9 +27,10 @@ Banked 2026-07-19 so they don't get lost. Revisit as needed.
 6. **Initial git commit** — ✅ done (`6d83a8a`, 2026-07-19). No remote yet;
    nothing pushed.
 
-7. **Hosting** — ✅ decided: Cloudflare Workers via @opennextjs/cloudflare
-   (see `docs/DEPLOY.md` for the manual steps). Cloudflare Access will gate
-   the app; revisit auth only if Access ever feels limiting.
+7. **Hosting** — ✅ decided (revised 2026-12): AWS, aligned with Trader: a
+   Lambda Web Function behind CloudFront, Google sign-in in the app, secrets
+   in SSM, CDK in `infra/` (`docs/DEPLOY.md`, `docs/AUTH.md`). It replaced
+   Cloudflare Workers + Access; Cloudflare keeps DNS only.
 
 8. **Roadmap review** — `docs/ROADMAP.md` holds the advisor-lens feature
    thinking and the Monarch integration design; pick the first slice.

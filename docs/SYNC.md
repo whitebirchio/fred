@@ -139,57 +139,38 @@ npm run monarch:refresh
 # Monarch password (hidden): ********
 # Multi-factor code (authenticator app or emailed code): 123456
 #
-# ✓ Token refreshed and pushed to https://fred.whitebirch.workers.dev.
+# ✓ Token refreshed and stored in ep-….neon.tech.
 # No further steps — the next sync will use it.
 ```
 
 One command, run whenever `/sync` shows the token is stale or a sync starts
 failing with `HTTP 401`/`403`. Your email and password are typed locally and
-sent only to Monarch — exactly as before — but instead of printing the token
-for you to copy into `.env` and `wrangler secret put` by hand, the script
-pushes `{ token, deviceUuid }` straight to the running app over HTTPS
-(`POST /api/monarch-credentials`), which stores it in the database
-(`src/lib/monarch-credentials.ts`, keyed into the existing `app_config`
-table). `getProvider()` reads it from there on every sync — no redeploy, no
-Cloudflare secrets involved for routine refreshes.
+sent only to Monarch. The script then writes `{ token, deviceUuid }` straight
+into the `app_config` row the app reads (`src/lib/monarch-credentials.ts`),
+using `DATABASE_URL` from `.env`: the Neon owner connection the laptop already
+holds for `db:push`. `getProvider()` reads it on every sync, with no deploy and
+no secret commands.
 
-**Why the database and not a Worker secret**: a Worker secret needs
-`wrangler secret put` — a CLI command with your Cloudflare login — every
-single refresh. Given how often this might need to happen, that overhead adds
-up. The database is just application data the app already reads on every
-request.
+**Why the database and not a deployment secret**: an SSM parameter (or, before,
+a Worker secret) would need a secret write and a fresh server on every
+refresh. The database is application data the app already reads.
+
+**Why it writes to the database rather than pushing to the app**: the
+Cloudflare build pushed the token over HTTPS to `POST /api/monarch-credentials`,
+authenticated with a Cloudflare Access service token. On AWS that route would
+need its own bearer secret and a hole in the sign-in gate. Writing to Neon
+needs neither: it uses a credential the laptop already has, and the
+internet-facing app is left with no endpoint that accepts credentials. The
+route is gone.
 
 **Why the password still never touches the deployed app**: only the
-*resulting token* is pushed, not your Monarch credentials. This keeps the
-trust boundary identical to the original design — your password's only
-destination is Monarch's own login endpoint, on your own machine.
+*resulting token* is stored, never your Monarch credentials. Your password's
+only destination is Monarch's own login endpoint, from your own machine.
 
-**One-time setup** — the push needs to authenticate through Cloudflare
-Access the same as everything else in Fred, so a script (not a person
-clicking through a login page) needs a **service token**:
-
-1. Zero Trust dashboard → **Access** → **Service Auth** → **Create Service
-   Token** (name it e.g. `fred-monarch-refresh`).
-2. Copy the **Client ID** and **Client Secret** — shown once.
-3. Zero Trust → **Access** → **Applications** → the application protecting
-   Fred → **Policies** → add a second policy: **Action: Allow**, rule type
-   **Include** → **Service Token** → select the token you just created.
-   (This is additive — your existing email-based policy for you and Kate is
-   untouched; either policy matching lets a request through.)
-4. In `.env`:
-   ```bash
-   CF_ACCESS_SERVICE_CLIENT_ID=<client id>
-   CF_ACCESS_SERVICE_CLIENT_SECRET=<client secret>
-   ```
-
-Without this, `monarch:refresh` still works end-to-end locally
-(`FRED_APP_URL` unset or pointed at `http://localhost:3000`, where Access
-enforcement doesn't apply), and against the deployed app it fails closed —
-Access rejects the push, and the script falls back to printing the raw
-token/device UUID so you can fall back to the old manual path
-(`wrangler secret put MONARCH_TOKEN` / `MONARCH_DEVICE_UUID` — the provider
-checks those as a fallback if the database has no token). It never silently
-does nothing.
+If `DATABASE_URL` is unset or the write fails, the script prints the raw
+token and device UUID instead, for `.env` (local dev falls back to
+`MONARCH_TOKEN`/`MONARCH_DEVICE_UUID` when the database holds no token). It
+never silently does nothing.
 
 **Caveats:**
 - Monarch actively hardens the login endpoint against non-browser clients
@@ -212,6 +193,7 @@ does nothing.
 - `/sync` shows how stale the current token is ("refreshed 3d ago") so a
   looming expiry is visible before it causes a failed sync, not just after.
 
-A nightly Cloudflare cron trigger can automate the sync call later (free
-tier) — it can't automate re-obtaining the token itself, since that step
-requires your login.
+A nightly EventBridge Scheduler → Lambda job (as Trader's engine runs; free
+tier) can automate the sync call later. It would also lift sync out of the
+60 s request limit (docs/DEPLOY.md). It can't automate re-obtaining the token
+itself, since that step requires your login.

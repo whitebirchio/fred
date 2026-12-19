@@ -15,13 +15,7 @@ const LINKS = [
   { href: "/sync", label: "Sync" },
 ];
 
-export function Nav({
-  email,
-  logoutUrl,
-}: {
-  email?: string | null;
-  logoutUrl?: string | null;
-}) {
+export function Nav({ email }: { email?: string | null }) {
   const pathname = usePathname();
   return (
     <header className="sticky top-0 z-20 border-b border-edge bg-surface/90 backdrop-blur">
@@ -47,12 +41,13 @@ export function Nav({
         {/* Absent in local dev, where there is no session to show. */}
         {email && (
           <div className="hidden shrink-0 items-center gap-2 text-[11px] text-ink-3 sm:flex">
-            <span title="Verified by Cloudflare Access">{email}</span>
-            {logoutUrl && (
-              <a href={logoutUrl} className="hover:text-ink-2 hover:underline">
+            <span title="Signed in with Google">{email}</span>
+            {/* POST, so a link elsewhere can't sign anyone out. */}
+            <form action="/auth/logout" method="post">
+              <button type="submit" className="hover:text-ink-2 hover:underline">
                 Sign out
-              </a>
-            )}
+              </button>
+            </form>
           </div>
         )}
       </div>
